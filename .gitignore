@@ -36,3 +36,14 @@ Thumbs.db
 materials.zip
 brief.md
 
+# Локальная сборка, хранилище и результаты проверок
+/.local/
+/delivery/
+*.sqlite*
+*.db
+*.db-*
+playwright-report/
+test-results/
+buyer-cabinet-853933.zip
+~$*
+
