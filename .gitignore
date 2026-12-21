@@ -1,0 +1,38 @@
+# Виртуальное окружение Python
+venv/
+.venv/
+
+# Переменные окружения и секреты
+.env
+.env.*
+!.env.example
+
+# Временные файлы Python
+__pycache__/
+*.py[cod]
+
+# Кеш тестирования
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Кеш инструментов проверки кода
+.mypy_cache/
+.ruff_cache/
+
+# Настройки редакторов
+.vscode/
+.idea/
+
+# Журналы приложения
+*.log
+logs/
+
+# Системные файлы
+Thumbs.db
+.DS_Store
+
+# Локальные материалы тестового задания
+materials.zip
+brief.md
+
