@@ -10,6 +10,7 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from uuid import uuid4
 
 import aiosqlite
@@ -60,7 +61,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.json()), {"email", "role"})
         self.assertEqual(response.headers["cache-control"], "no-store")
-        self.assertTrue(0 < int(response.headers["x-session-expires"]) - time.time() <= auth.LIFETIME)
+        self.assertTrue(0 < int(response.headers["x-session-expires"]) - time.time() <= auth.SESSION_LIFETIME)
         cookie = response.headers["set-cookie"].lower()
         for attribute in ("httponly", "samesite=strict", "path=/api"):
             self.assertIn(attribute, cookie)
@@ -126,7 +127,13 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         settings = replace(self.settings, origin="https://127.0.0.1:8053", allow_local_http=False)
         response = Response()
         await auth.issue(response, settings, self.app.state.redis, uuid4().hex)
-        self.assertTrue("secure" in response.headers["set-cookie"].lower())
+        cookies = response.headers.getlist("set-cookie")
+        self.assertEqual(len(cookies), 2)
+        for cookie in cookies:
+            for flag in ("secure", "httponly", "samesite=strict"):
+                self.assertTrue(flag in cookie.lower())
+        self.assertTrue("Path=/api;" in cookies[0] and "Max-Age=43200;" in cookies[0])
+        self.assertTrue("Path=/api/auth;" in cookies[1] and "Max-Age=604800;" in cookies[1])
 
     async def test_invalid_credentials(self) -> None:
         """Сравнивает ответы для неверного пароля и отсутствующего профиля."""
@@ -308,15 +315,16 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         """Проверяет активность, срок, привязку, отзыв и повторное предъявление."""
         token = await self.login()
         claims = jwt.decode(token, self.settings.secret, algorithms=[auth.ALGORITHM], audience=auth.AUDIENCE)
-        self.assertEqual(set(claims), {"iss", "aud", "iat", "exp", "sub", "jti"})
+        self.assertEqual(set(claims), {"iss", "aud", "iat", "exp", "sub", "jti", "sid"})
         current = await self.client.get("/api/auth/session")
-        self.assertEqual(int(current.headers["x-session-expires"]), claims["exp"])
-        self.assertEqual(claims["exp"] - claims["iat"], 900)
+        self.assertEqual(int(current.headers["x-access-expires"]), claims["exp"])
+        self.assertEqual(int(current.headers["x-session-expires"]) - claims["iat"], 604800)
+        self.assertEqual(claims["exp"] - claims["iat"], 43200)
         redis = self.app.state.redis
-        key = auth.session_key(self.settings, claims["jti"])
-        self.assertTrue(0 < await redis.ttl(key) <= auth.LIFETIME)
+        key = auth.session_key(self.settings, claims["sid"])
+        self.assertTrue(604790 < await redis.ttl(key) <= auth.SESSION_LIFETIME)
         for change in ({"exp": int(time.time()) - 1}, {"iss": "elsewhere"}, {"aud": "other"},
-                       {"sub": uuid4().hex}, {"jti": uuid4().hex}):
+                       {"sub": uuid4().hex}, {"sid": uuid4().hex}, {"jti": uuid4().hex}):
             invalid = jwt.encode({**claims, **change}, self.settings.secret, algorithm=auth.ALGORITHM)
             response = await self.client.get("/api/me", headers={"cookie": f"{auth.COOKIE}={invalid}"})
             self.assertEqual(response.status_code, 401)
@@ -326,6 +334,114 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await redis.exists(key))
         old = await self.client.get("/api/me", headers={"cookie": f"{auth.COOKIE}={token}"})
         self.assertEqual(old.status_code, 401)
+
+    async def test_refresh_rotation(self) -> None:
+        """Проверяет восстановление без JWT, одноразовость и отзыв без активного доступа."""
+        token = await self.login()
+        previous = self.client.cookies[auth.REFRESH_COOKIE]
+        before = await self.client.get("/api/auth/session")
+        path = "/api/auth/refresh"
+        self.assertEqual((await self.client.post(path, json={}, headers={"Origin": "https://example.com"})).status_code, 403)
+        self.assertEqual((await self.client.post(path, json={}, headers={"X-Buyer-Action": ""})).status_code, 403)
+        self.assertEqual((await self.client.post(path, content=b"{}")).status_code, 415)
+        self.client.cookies.delete(auth.COOKIE)
+        self.assertEqual((await self.client.get("/api/orders")).status_code, 401)
+        cold = await self.client.get("/api/auth/session")
+        self.assertIsNone(cold.json())
+        self.assertEqual(cold.headers["X-Refresh-Available"], "1")
+        result = await self.client.post(path, json={})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), before.json())
+        self.assertEqual(result.headers["X-Session-Expires"], before.headers["X-Session-Expires"])
+        current = self.client.cookies[auth.REFRESH_COOKIE]
+        self.assertTrue(previous != current and self.client.cookies[auth.COOKIE] != token)
+        self.assertEqual((await self.client.get("/api/orders")).status_code, 200)
+        stale = await self.client.get("/api/me", headers={"cookie": f"{auth.COOKIE}={token}"})
+        self.assertEqual(stale.status_code, 401)
+        replay = await self.client.post(path, json={}, headers={"cookie": f"{auth.REFRESH_COOKIE}={previous}"})
+        self.assertEqual(replay.status_code, 401)
+        self.assertFalse("set-cookie" in replay.headers)
+        self.client.cookies.delete(auth.COOKIE)
+        logout = await self.client.post("/api/auth/logout", json={})
+        self.assertEqual(logout.status_code, 200)
+        self.assertEqual(len(logout.headers.get_list("set-cookie")), 2)
+        self.assertFalse(self.client.cookies)
+        revoked = await self.client.post(path, json={}, headers={"cookie": f"{auth.REFRESH_COOKIE}={current}"})
+        self.assertEqual(revoked.status_code, 401)
+        for secret in (token, previous, current):
+            self.assertFalse(secret in self.log.getvalue())
+
+    async def test_absolute_deadline(self) -> None:
+        """Проверяет последний неполный интервал и запрет продления после семи суток."""
+        await self.login()
+        initial = await self.client.get("/api/auth/session")
+        end = int(initial.headers["X-Session-Expires"])
+        sid = self.client.cookies[auth.REFRESH_COOKIE].split(".")[0]
+        key = auth.session_key(self.settings, sid)
+        redis = self.app.state.redis
+        self.assertEqual(await redis.expiretime(key), end)
+        self.assertFalse(self.client.cookies[auth.REFRESH_COOKIE] in await redis.get(key))
+        # Подменяем время только в модуле авторизации без изменения системных часов и Redis.
+        with patch("backend.auth.time") as clock:
+            for interval in range(1, 14):
+                now = end - 604800 + interval * 43200
+                clock.time.return_value = now
+                step = await self.client.post("/api/auth/refresh", json={})
+                self.assertEqual(step.status_code, 200)
+                self.assertEqual(int(step.headers["X-Access-Expires"]), now + 43200)
+                self.assertEqual(int(step.headers["X-Session-Expires"]), end)
+            clock.time.return_value = end - 75
+            result = await self.client.post("/api/auth/refresh", json={})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(int(result.headers["X-Access-Expires"]), end)
+            self.assertEqual(int(result.headers["X-Session-Expires"]), end)
+            for cookie in result.headers.get_list("set-cookie"):
+                self.assertIn("Max-Age=75", cookie)
+            self.assertEqual(await redis.expiretime(key), end)
+            clock.time.return_value = end
+            expired = await self.client.post("/api/auth/refresh", json={})
+            self.assertEqual(expired.status_code, 401)
+            self.assertFalse("set-cookie" in expired.headers)
+
+    async def test_independent_logins(self) -> None:
+        """Выход на одном устройстве не прекращает доступ на другом."""
+        await self.login()
+        refresh = self.client.cookies[auth.REFRESH_COOKIE]
+        self.client.cookies.clear()
+        await self.login()
+        await self.client.post("/api/auth/logout", json={})
+        self.assertEqual((await self.client.post("/api/auth/refresh", json={})).status_code, 401)
+        resumed = await self.client.post("/api/auth/refresh", json={},
+                                         headers={"cookie": f"{auth.REFRESH_COOKIE}={refresh}"})
+        self.assertEqual(resumed.status_code, 200)
+        self.assertEqual((await self.client.get("/api/orders")).status_code, 200)
+        await self.client.post("/api/auth/logout", json={})
+
+    async def test_previous_release(self) -> None:
+        """Старый сеанс сохраняет исходный срок и не получает право обновления."""
+        user = await storage.lookup(self.db, storage.DEMO_EMAILS[0])
+        now = int(time.time())
+        token_id = uuid4().hex
+        legacy = jwt.encode({"sub": user.id, "jti": token_id, "iss": auth.ISSUER, "aud": auth.AUDIENCE,
+                             "iat": now, "exp": now + 900}, self.settings.secret, algorithm=auth.ALGORITHM)
+        await self.app.state.redis.set(auth.session_key(self.settings, token_id), user.id, ex=900)
+        headers = {"cookie": f"{auth.COOKIE}={legacy}"}
+        session = await self.client.get("/api/auth/session", headers=headers)
+        self.assertEqual(session.json()["email"], storage.DEMO_EMAILS[0])
+        self.assertEqual(int(session.headers["X-Session-Expires"]), now + 900)
+        self.assertEqual((await self.client.post("/api/auth/refresh", json={}, headers=headers)).status_code, 401)
+        self.assertEqual((await self.client.post("/api/auth/logout", json={}, headers=headers)).status_code, 200)
+
+    async def test_simultaneous_refresh(self) -> None:
+        """Два запроса с одной cookie не могут независимо получить новый доступ."""
+        await self.login()
+        cookie = f"{auth.REFRESH_COOKIE}={self.client.cookies[auth.REFRESH_COOKIE]}"
+        results = await asyncio.gather(*(
+            self.client.post("/api/auth/refresh", json={}, headers={"cookie": cookie}) for _ in range(2)
+        ))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 401])
+        self.assertEqual((await self.client.get("/api/me")).status_code, 200)
+        await self.client.post("/api/auth/logout", json={})
 
     async def test_origin_and_limits(self) -> None:
         """Отклоняет посторонний сайт, запрос без защиты и чрезмерные попытки."""

@@ -6,7 +6,7 @@ import {clearCart, cartSize, setProducts, requestedItems, drawCatalog, drawRevie
 import {showWork, workAction, clearWork, unsaved} from './manager.js';
 
 const channel=new BroadcastChannel('buyer-session');
-let profile=null, order=null, screen='', busy=false, revision=0;
+let profile=null, pendingProfile=null, order=null, screen='', busy=false, revision=0;
 const manager=()=>profile?.role==='manager';
 const listPath=()=>manager()?'manager/orders':'orders';
 const publicLink='<a class="link" href="./">Заявка № 853933</a>';
@@ -27,6 +27,7 @@ function conceal(end=false){
     clearWork();
     setProducts([],route,drawHeader);
     profile=null;
+    pendingProfile=null;
     screen='';
   }
 }
@@ -178,7 +179,7 @@ function locationScreen(){
 
 /** Проверяет профиль перед возвратом на закрытую страницу. */
 async function restore(changed=false){
-  const previous=profile;
+  const previous=changed?null:profile||pendingProfile;
   conceal(changed);
   if(document.hidden)return;
   const run=revision;
@@ -187,15 +188,19 @@ async function restore(changed=false){
     if(run!==revision)return;
     if(!actual)return previous?expired():login();
     if(previous&&(previous.email!==actual.email||previous.role!==actual.role)){
-      conceal(true);
       history.replaceState(null,'','/account');
+      return restore(true);
     }
+    pendingProfile=null;
     profile=actual;
     await show(true);
   }catch(error){
     if(run!==revision)return;
     if(error.status===401)return expired();
-    conceal(true);
+    // При сбое связи скрываем данные и сохраняем корзину до проверки владельца.
+    pendingProfile=previous;
+    profile=null;
+    conceal();
     drawHeader();
     problem('Сервис недоступен. Повторите проверку сеанса.','session');
   }

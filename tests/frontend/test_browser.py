@@ -452,14 +452,89 @@ class SessionTests(LocalServer):
         self.open_card(p, "900002")
         self.download(p, "900002")
 
+    def test_silent_refresh(self) -> None:
+        """Сохраняет незавершённую заявку при фоновом обновлении через двенадцать часов."""
+        page = self.page
+        page.clock.install()
+        page.goto(self.origin + "/account")
+        self.sign_in(page, storage.DEMO_EMAILS[0], self.password)
+        self.act(page, "catalog")
+        self.select(1)
+        self.act(page, "manual")
+        page.fill("[name=clientName]", "Труба для проверки")
+        page.clock.fast_forward(1_800_000)
+        expect(page.locator("#basket b")).to_have_text("1 позиция · 1 шт.")
+        # Браузерные часы и срок хранения cookie в сетевом процессе независимы.
+        page.context.clear_cookies(name=auth.COOKIE)
+        with page.expect_response("**/api/auth/refresh") as renewed:
+            page.clock.fast_forward(41_401_000)
+        self.assertEqual(renewed.value.status, 200)
+        expect(page.locator("[name=clientName]")).to_have_value("Труба для проверки")
+        expect(page.locator("#basket b")).to_have_text("1 позиция · 1 шт.")
+        self.assertEqual(page.evaluate("localStorage.length + sessionStorage.length"), 0)
+        page.keyboard.press("Escape")
+        self.act(page, "review", "#basket")
+        expect(page.locator(".review-line")).to_have_count(1)
+        self.exit_profile(page)
+
+    def test_resume_without_access(self) -> None:
+        """Возвращает профиль после сна и однократно повторяет отклонённое создание."""
+        page = self.page
+        page.goto(self.origin + "/account")
+        self.sign_in(page, "multi@example.com", self.multi)
+        other = page.context.new_page()
+        other.goto(self.origin + "/account")
+        expect(other.locator(".registry-count")).to_have_text("Всего 2")
+        rotations = []
+        page.context.on("response", lambda r: rotations.append(r.status) if r.url.endswith("/auth/refresh") else None)
+        page.context.clear_cookies(name=auth.COOKIE)
+        other.reload(wait_until="commit")
+        page.reload()
+        for tab in (page, other):
+            expect(tab.locator(".registry-count")).to_have_text("Всего 2")
+        self.assertEqual(rotations, [200])
+        other.close()
+        self.act(page, "catalog")
+        self.select(1)
+        self.act(page, "review", "#basket")
+        self.expected_failures = {401}
+        page.context.clear_cookies(name=auth.COOKIE)
+        with page.expect_response("**/api/auth/refresh") as renewed:
+            self.act(page, "create")
+        self.assertEqual(renewed.value.status, 200)
+        expect(page.locator(".bill-summary")).to_contain_text("Счёт не выставлен")
+        self.act(page, "list")
+        expect(page.locator(".registry-count")).to_have_text("Всего 3")
+        self.exit_profile(page)
+
+    def test_refresh_retry(self) -> None:
+        """Оставляет карточку открытой при кратком отказе продления и повторяет попытку."""
+        page = self.page
+        self.expected_failures = {503}
+        page.clock.install()
+        page.goto(self.origin + "/account")
+        self.sign_in(page, storage.DEMO_EMAILS[0], self.password)
+        self.open_card(page, "900001")
+        page.context.clear_cookies(name=auth.COOKIE)
+        page.route("**/auth/refresh", lambda r: r.fulfill(status=503, json={}), times=1)
+        with page.expect_response("**/api/auth/refresh") as outage:
+            page.clock.fast_forward(43_201_000)
+        self.assertEqual(outage.value.status, 503)
+        expect(page.locator("h1")).to_contain_text("900001")
+        with page.expect_response("**/api/auth/refresh") as restored:
+            page.clock.fast_forward(31_000)
+        self.assertEqual(restored.value.status, 200)
+        expect(page.locator("h1")).to_contain_text("900001")
+        self.exit_profile(page)
+
     def test_idle_expiration(self) -> None:
-        """Убирает карточку через 15 минут без нажатий и повторных запросов."""
+        """Убирает закрытые данные спустя семь суток даже без нажатий."""
         page = self.page
         page.clock.install()
         page.goto(self.origin + "/account")
         self.sign_in(page, storage.DEMO_EMAILS[0], self.password)
         self.open_card(page, "900001")
-        page.clock.fast_forward(901_000)
+        page.clock.fast_forward(604_801_000)
         expect(page.locator("#notice")).to_contain_text("Сеанс истёк")
         expect(page.locator("[data-act^=download]")).to_be_hidden()
         self.assertNotIn("900001", page.text_content("body"))

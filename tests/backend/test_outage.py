@@ -91,6 +91,7 @@ class RedisOutageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await client.get("/api/me")).status_code, 503)
         self.assertEqual((await client.get("/api/orders/" + order.json()["number"] + "/pdf")).status_code, 503)
         self.assertEqual((await client.post("/api/auth/login", json=data)).status_code, 503)
+        self.assertEqual((await client.post("/api/auth/refresh", json={})).status_code, 503)
         self.assertEqual((await client.post("/api/auth/logout", json={})).status_code, 503)
         body = {"items": [{"clientName": "Труба", "quantity": 1, "unit": "шт."}]}
         self.assertEqual((await client.post("/api/orders", json=body)).status_code, 503)

@@ -165,13 +165,15 @@ def create_app(settings: auth.Settings) -> FastAPI:
             raise HTTPException(401, "Войдите в кабинет")
         return profile
 
+    @app.post("/api/auth/refresh", dependencies=[Depends(auth.check_origin)])
+    async def refresh(request: Request, response: Response) -> Profile:
+        """Обновляет доступ из кабинета без повторного ввода пароля."""
+        return await auth.renew(request, response)
+
     @app.post("/api/auth/logout", dependencies=[Depends(auth.check_origin)])
-    async def logout(response: Response, session: SessionDep) -> dict[str, str]:
+    async def logout(request: Request, response: Response) -> dict[str, str]:
         """Подтверждает завершение только после удаления активной записи."""
-        with operation("redis.revoke"):
-            await app.state.redis.delete(session.key)
-        response.delete_cookie(auth.COOKIE, path="/api", secure=settings.secure,
-                               httponly=True, samesite="strict")
+        await auth.revoke(request, response)
         return {"detail": "Сеанс завершён"}
 
     @app.get("/api/me")
@@ -184,11 +186,12 @@ def create_app(settings: auth.Settings) -> FastAPI:
         """При открытии формы разрешает анонимный просмотр без ошибки в консоли."""
         try:
             session = await auth.active_session(request)
-            profile = await me(session)
-            response.headers["X-Session-Expires"] = str(session.expires)
-            return profile
+            auth.deadlines(response, session.expires, session.end)
+            return session.profile
         except HTTPException as exc:
             if exc.status_code == 401:
+                if auth.REFRESH_COOKIE in request.cookies:
+                    response.headers["X-Refresh-Available"] = "1"
                 return None
             raise
 
