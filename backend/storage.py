@@ -1,5 +1,6 @@
-"""Схема локальной SQLite и выборки с ограничением по владельцу."""
+"""Схема SQLite и выборки с ограничением по владельцу."""
 
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,34 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".local"
 DATABASE = LOCAL / "buyers.sqlite3"
 DEMO_EMAILS = ("first@example.com", "second@example.com")
+
+
+def database_path() -> Path:
+    """Выбирает один файл для сервера и CLI, отказываясь от работы без тома в облаке."""
+    mode = os.getenv("BUYER_MODE", "local")
+    if mode == "local" and not os.getenv("RAILWAY_SERVICE_ID"):
+        return DATABASE
+    if mode != "cloud" or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") != "/data":
+        raise RuntimeError("Для облачного запуска нужен постоянный том /data")
+    folder = Path("/data")
+    # Для привязанных каталогов Linux is_mount() не всегда отличает том от обычной папки.
+    mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+    if not any(line.split()[4] == "/data" for line in mounts) or folder.is_symlink():
+        raise RuntimeError("Том /data не подключён")
+    target = folder / "buyers.sqlite3"
+    if target.is_symlink() or (folder / "private").is_symlink():
+        raise RuntimeError("Перенаправление хранилища запрещено")
+    return target
+
+
+def prepare_user(path: Path) -> None:
+    """После монтирования отдаёт каталог штатному пользователю контейнера и снимает права root."""
+    if os.getenv("BUYER_MODE") == "cloud" and os.getuid() == 0:
+        os.chown(path.parent, 10001, 10001)
+        os.setgroups([])
+        os.setgid(10001)
+        os.setuid(10001)
+        os.umask(0o077)
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,7 @@
 """Локальный просмотр публичной сборки с помощью стандартного HTTP-сервера."""
 
 import argparse
+import re
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -30,6 +31,7 @@ class CabinetPreview(PublicHandler):
         if urlsplit(self.path).path not in {"/", "/index.html"}:
             return super().send_head()
         page = (Path(self.directory) / "index.html").read_text(encoding="utf-8")
+        page = re.sub(r' data-account="[^"]*"', "", page)
         content = page.replace('data-mode="static"', 'data-mode="static" data-account="http://127.0.0.1:8053/account"').encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")

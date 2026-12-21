@@ -1,12 +1,13 @@
-"""Локальный сайт и API кабинета покупателя и очереди менеджера."""
+"""Сайт и API кабинета покупателя и очереди менеджера."""
 
 import asyncio
 import os
 import secrets
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -72,17 +73,36 @@ def create_app(settings: auth.Settings) -> FastAPI:
         await storage.initialize(settings.database)
         app.state.products = await asyncio.to_thread(catalog.load, MATERIALS / "order.json")
         app.state.dummy = await asyncio.to_thread(auth.PASSWORDS.hash, secrets.token_hex(32))
-        async with Redis(
-            host="127.0.0.1", port=settings.redis_port, decode_responses=True,
-            socket_connect_timeout=1, socket_timeout=1, retry=Retry(NoBackoff(), 0),
-        ) as redis:
+        timeout = 5 if settings.redis_url else 1
+        options = dict(decode_responses=True, socket_connect_timeout=timeout,
+                       socket_timeout=timeout, retry=Retry(NoBackoff(), 0))
+        pool = (Redis.from_url(settings.redis_url, **options) if settings.redis_url
+                else Redis(host="127.0.0.1", port=settings.redis_port, **options))
+        async with pool as redis:
             app.state.redis = redis
             yield
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.include_router(processing.router)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])
+    hosts = [urlsplit(settings.origin).hostname]
+    if settings.cloud_port is not None:
+        hosts.append("healthcheck.railway.app")
+
+        @app.middleware("http")
+        async def check_host(request: Request, call_next: Callable) -> Response:
+            """Ограничивает служебное имя проверкой процесса, не расширяя Origin."""
+            host = request.headers.getlist("host")
+            if host not in ([hosts[0]], [hosts[0] + ":443"]) and not (
+                request.url.path == "/health/live" and len(host) == 1
+                and host[0].split(":")[0] == "healthcheck.railway.app"
+            ):
+                return Response(status_code=400)
+            return await call_next(request)
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts, www_redirect=False)
+    # Две одновременные операции Argon2 оставляют запас памяти на тарифе Free.
+    hashing = asyncio.Semaphore(2)
     app.add_middleware(RequestLog)
 
     @app.exception_handler(RequestValidationError)
@@ -123,7 +143,8 @@ def create_app(settings: auth.Settings) -> FastAPI:
     async def register(body: Registration) -> dict[str, str]:
         """Даёт одинаковый ответ при новом и при уже занятом адресе."""
         email = body.email.casefold()
-        password_hash = await asyncio.to_thread(auth.PASSWORDS.hash, body.password.get_secret_value())
+        async with hashing:
+            password_hash = await asyncio.to_thread(auth.PASSWORDS.hash, body.password.get_secret_value())
         if email not in storage.DEMO_EMAILS:
             await storage.register(settings.database, email, password_hash)
         return {"detail": "Если адрес свободен, профиль создан. Войдите со своим паролем."}
@@ -134,7 +155,8 @@ def create_app(settings: auth.Settings) -> FastAPI:
         account = await storage.lookup(settings.database, body.email.casefold())
         password_hash = account.password_hash if account else app.state.dummy
         with operation("password.verify"):
-            valid = await asyncio.to_thread(auth.PASSWORDS.verify, body.password.get_secret_value(), password_hash)
+            async with hashing:
+                valid = await asyncio.to_thread(auth.PASSWORDS.verify, body.password.get_secret_value(), password_hash)
         if not valid or not account:
             raise HTTPException(401, "Неверный адрес или пароль")
         await auth.issue(response, settings, app.state.redis, account.id)
@@ -231,7 +253,7 @@ def create_app(settings: auth.Settings) -> FastAPI:
     @app.get("/index.html")
     @app.get("/account")
     async def home() -> HTMLResponse:
-        """Подключает закрытые маршруты только при локальном запуске приложения."""
+        """Подключает закрытые маршруты только на сервере приложения."""
         page = await asyncio.to_thread((PUBLIC / "index.html").read_text, encoding="utf-8")
         return HTMLResponse(page.replace('data-mode="static"', 'data-mode="server"'))
 

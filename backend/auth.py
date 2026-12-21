@@ -1,10 +1,11 @@
-"""Сеансы, проверка паролей, ограничение запросов и привязка к локальному сайту."""
+"""Сеансы, проверка паролей, ограничение запросов и проверка источника запросов."""
 
 import hashlib
 import hmac
 import os
 import re
 import time
+from ipaddress import ip_address, ip_network
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -16,7 +17,7 @@ from pwdlib import PasswordHash
 from redis.asyncio import Redis
 
 from .observability import operation
-from .storage import DATABASE, profile
+from .storage import DATABASE, database_path, profile
 from .schemas import Profile
 
 PASSWORDS = PasswordHash.recommended()
@@ -43,11 +44,23 @@ class Settings:
     database: Path = DATABASE
     redis_port: int = field(default_factory=lambda: int(os.getenv("BUYER_REDIS_PORT", "16853")))
     namespace: str = "buyer:853933:"
+    redis_url: str | None = field(default=None, repr=False)
+    cloud_port: int | None = None
 
     def __post_init__(self) -> None:
         """Разрешает HTTP только по явному флагу и на адресе обратной петли."""
         if len(self.secret.encode()) < 32:
             raise ValueError("Задайте случайный секрет длиной минимум 32 байта")
+        if self.cloud_port is not None:
+            if self.allow_local_http or not 1 <= self.cloud_port <= 65535:
+                raise ValueError("Облачный режим требует HTTPS и порт процесса")
+            if not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.up\.railway\.app", self.origin):
+                raise ValueError("Укажите точный HTTPS-адрес сервиса Railway")
+            if not re.fullmatch(r"redis://default:[a-f0-9]{64,128}@redis\.railway\.internal:6379", self.redis_url or ""):
+                raise ValueError("Требуется закрытый Redis с паролем")
+            return
+        if self.redis_url is not None:
+            raise ValueError("Для локального Redis используйте порт")
         if not re.fullmatch(r"https?://127\.0\.0\.1:[1-9][0-9]{0,4}", self.origin):
             raise ValueError("Для локального режима нужен точный адрес 127.0.0.1 с портом")
         if not self.secure and not self.allow_local_http:
@@ -63,8 +76,13 @@ class Settings:
     @classmethod
     def environment(cls, local_http: bool) -> "Settings":
         """Читает настройки из процесса запуска."""
+        database = database_path()
+        if os.getenv("BUYER_MODE") == "cloud":
+            return cls(secret=os.environ["BUYER_SECRET"], origin=os.environ["BUYER_ORIGIN"],
+                       allow_local_http=local_http, database=database, cloud_port=int(os.environ["PORT"]),
+                       redis_url=os.environ["BUYER_REDIS_URL"])
         return cls(
-            secret=os.environ["BUYER_SECRET"],
+            database=database, secret=os.environ["BUYER_SECRET"],
             origin=os.getenv("BUYER_ORIGIN", "http://127.0.0.1:8053"),
             allow_local_http=local_http,
             redis_port=int(os.getenv("BUYER_REDIS_PORT", "16853")),
@@ -82,10 +100,29 @@ def check_origin(request: Request) -> None:
         raise HTTPException(415, "Ожидается JSON")
 
 
+def client_address(request: Request) -> str:
+    """Берёт адрес от внутреннего прокси Railway, не доверяя цепочке X-Forwarded-For."""
+    host = request.client.host if request.client else "unknown"
+    if request.app.state.settings.cloud_port is None:
+        return host
+    headers = request.headers
+    values = headers.getlist("x-real-ip")
+    if len(values) != 1 or headers.getlist("x-forwarded-proto") != ["https"] or "%" in values[0]:
+        return host
+    try:
+        peer = ip_address(host)
+        # Только внутренний прокси Railway сообщает адрес клиента для лимита.
+        if peer.is_private or peer in ip_network("100.64.0.0/10"):
+            return str(ip_address(values[0]))
+    except ValueError:
+        pass
+    return host
+
+
 async def limit(request: Request) -> None:
     """Атомарно считает попытки на минуту, скрывая адрес источника в ключе Redis."""
     settings = request.app.state.settings
-    host = request.client.host if request.client else "unknown"
+    host = client_address(request)
     digest = hmac.digest(settings.secret.encode(), host.encode(), hashlib.sha256).hex()
     key = settings.namespace + "limit:" + digest
     with operation("redis.limit"):

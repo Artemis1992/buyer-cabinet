@@ -24,7 +24,7 @@ from backend import auth, storage
 from backend.main import create_app
 from backend.seed import prepare
 from tests.buyers import attach_order
-from tools.build_site import SITE, build
+from tools.build_site import ACCOUNT_URL, SITE, build
 from tools.serve_site import CabinetPreview, PublicHandler
 
 
@@ -83,7 +83,7 @@ class PublicTests(BrowserCase):
     def setUpClass(cls) -> None:
         """Создаёт временную копию и открывает её без серверного API."""
         super().setUpClass()
-        build()
+        build(account="")
         root = Path(cls.enterClassContext(TemporaryDirectory(dir=storage.LOCAL)))
         shutil.copytree(SITE, root / "buyer-cabinet")
         shutil.copytree(SITE, root, dirs_exist_ok=True)
@@ -104,6 +104,29 @@ class PublicTests(BrowserCase):
         expect(self.page.locator("tbody tr")).to_have_count(10)
         self.assertFalse(any("/api/" in item or not item.startswith(url) for item in requests))
         expect(self.page.locator("a[href*='account']")).to_have_count(0)
+
+    def test_public_link(self) -> None:
+        """Проверяет кнопку по HTTPS и независимую загрузку заявки без запросов к кабинету."""
+        build()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(PublicHandler, directory=str(SITE)))
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = f"http://127.0.0.1:{server.server_port}/"
+        page = self.page
+        requests = []
+        page.on("request", lambda r: requests.append(r.url))
+        page.goto(address + "?account=https://example.org/")
+        expect(page.locator(".amount")).to_have_text("131 786 ₽")
+        link = page.locator("#header .accent")
+        self.assertTrue(ACCOUNT_URL.startswith("https://"))
+        for width in (360, 390, 1440):
+            page.set_viewport_size({"width": width, "height": 840})
+            expect(link).to_be_visible()
+            expect(link).to_have_attribute("href", ACCOUNT_URL)
+            expect(link).to_have_text("Личный кабинет")
+            self.assertEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+        self.assertFalse(any("/api/" in url or not url.startswith(address) for url in requests))
 
     def test_account_link(self) -> None:
         """Добавляет ссылку лишь в совместном локальном режиме без изменения сборки."""

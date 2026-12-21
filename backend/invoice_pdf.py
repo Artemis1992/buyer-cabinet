@@ -189,7 +189,7 @@ def _request_document(order: Order, email: str) -> bytes:
     total = ParagraphStyle("Итог", parent=amount, fontName="Inter-Bold", textColor=_GREEN, fontSize=10)
     created = "Дата не указана"
     if order.created:
-        created = datetime.fromisoformat(order.created).astimezone().strftime("%d.%m.%Y в %H:%M")
+        created = datetime.fromisoformat(order.created).astimezone().strftime("%d.%m.%Y в %H:%M UTC%z")
     story = [
         Paragraph(f"Заявка № {order.number}", title),
         Spacer(1, 12),
