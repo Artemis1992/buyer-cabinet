@@ -17,6 +17,8 @@ from fastapi import HTTPException, Request, Response
 from pwdlib import PasswordHash
 from redis.asyncio import Redis
 
+from tools.build_site import CATALOG_PATH
+
 from .observability import operation
 from .storage import DATABASE, database_path, profile
 from .schemas import Profile
@@ -86,7 +88,10 @@ class Settings:
         """Читает настройки из процесса запуска."""
         database = database_path()
         if os.getenv("BUYER_MODE") == "cloud":
-            return cls(secret=os.environ["BUYER_SECRET"], origin=os.environ["BUYER_ORIGIN"],
+            # В Railway хранится полная ссылка. Браузер отправляет Origin без пути и фрагмента.
+            # Снимаем только известное окончание, остальные адреса проверит строгий шаблон.
+            origin = os.environ["BUYER_ORIGIN"].removesuffix(CATALOG_PATH)
+            return cls(secret=os.environ["BUYER_SECRET"], origin=origin,
                        allow_local_http=local_http, database=database, cloud_port=int(os.environ["PORT"]),
                        redis_url=os.environ["BUYER_REDIS_URL"])
         return cls(

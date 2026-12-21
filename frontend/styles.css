@@ -461,13 +461,15 @@ dt{color:var(--muted)}
 /* Число заявок владельца не включает публичный пример. */
 .registry-title{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
 .registry-count{font-size:1rem;color:var(--muted);font-variant-numeric:tabular-nums}
-.reg .reference-order{margin-top:32px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;color:var(--muted);border-top:1px solid var(--line);padding-top:20px}
 .overview .account-back{display:inline-flex;margin-bottom:15px}
-@media(max-width:480px){.registry-title{gap:10px}.reg .reference-order{gap:8px}}
+@media(max-width:480px){.registry-title{gap:10px}}
 /* Общая шапка и формы учётной записи. */
 a {text-decoration:none}
-.public-head {justify-content:space-between;min-height:74px;padding-block:12px;gap:12px}
-.public-head .link {color:var(--pale)}
+.auth-head {justify-content:space-between;min-height:74px;padding-block:12px;gap:12px}
+.auth-head .link {color:var(--pale)}
+.guest-login {color:var(--pale);font-size:.93rem;white-space:nowrap}
+.guest-login:hover {text-decoration:underline}
+@media(max-width:400px){.guest-login{font-size:.84rem}.headright:has(.guest-login) .accent svg{display:none}}
 #profileMenu p,.auth,.fields,.registry-row>div,.composition,.basket-row,.review-line,
 .edit-line,.product-info,.reg-caption,.good,.choose,dialog dd,.bill-label {overflow-wrap:anywhere;min-width:0}
 .access {background:var(--soft);padding:clamp(32px,7vw,100px) 0}
@@ -501,7 +503,7 @@ a {text-decoration:none}
 .edit-line>*,.review-line>*,.goods-title,.catalog-head,.goods,.columns>*,.reg-total {min-width:0}
 .edit-line textarea,.edit-line input {width:100%;min-width:0}
 @media(max-width:650px) {
- .public-head .btn {padding-inline:12px;font-size:.86rem}
+ .auth-head .btn {padding-inline:12px;font-size:.86rem}
  .registry-title .link {margin-left:0}
  .manager-bottom .btn {min-height:39px}
  .reg-total,.registry-row>div {overflow-wrap:anywhere;white-space:normal}

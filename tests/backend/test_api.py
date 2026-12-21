@@ -71,12 +71,15 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         """Проверяет явные списки ресурсов и отсутствие файлов прежнего интерфейса."""
         from tools.build_site import FRONTEND
 
-        for path in ("/", "/account", "/index.html"):
-            page = await self.client.get(path)
-            self.assertEqual(page.status_code, 200)
-            self.assertIn('data-mode="server"', page.text)
-            self.assertNotIn("unsafe-", page.headers["content-security-policy"])
-        for name in (*FRONTEND, "api.js", "manager.js", "catalog.js", "account.js"):
+        for path in ("/", "/index.html", "/?account=https://example.org"):
+            redirect = await self.client.get(path)
+            self.assertEqual(redirect.status_code, 307)
+            self.assertEqual(redirect.headers["location"], "/account#catalog")
+        page = await self.client.get("/account")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn("data-mode", page.text)
+        self.assertNotIn("unsafe-", page.headers["content-security-policy"])
+        for name in set(FRONTEND) - {"index.html"}:
             self.assertEqual((await self.client.get("/" + name)).status_code, 200)
         for old in ("account/index.html", "app.js", "account/account.css", "account/account.js",
                     "account/editor.js", "account/catalog.js", "assets/mark.svg", "assets/parcel.svg",
@@ -231,6 +234,18 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         for suffix in ("", "/invoice"):
             self.assertEqual((await self.client.get(url + suffix)).status_code, 401)
         self.assertFalse(any("Труба-контроль" in str(json.loads(line)) for line in self.log.getvalue().splitlines()))
+
+    async def test_guest_catalog(self) -> None:
+        """Гость видит ассортимент покупателя без доступа к контактам, личным данным и записи."""
+        items = (await self.client.get("/api/catalog")).json()
+        self.assertEqual(len(items), 10)
+        self.assertTrue(all("supplierSku" not in row and "supplierName" not in row for row in items))
+        for path in ("orders", "orders/900001/invoice", "manager/orders", "products", "me"):
+            self.assertEqual((await self.client.get("/api/" + path)).status_code, 401)
+        body = {"items": [{"productId": "product-1", "quantity": 1}]}
+        self.assertEqual((await self.client.post("/api/orders", json=body)).status_code, 401)
+        await self.login()
+        self.assertEqual((await self.client.get("/api/products")).json(), items)
 
     async def test_catalog(self) -> None:
         """Проверяет источник размеров, закрытый доступ, разбор ключей и снимок заказа."""

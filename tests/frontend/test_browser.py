@@ -5,13 +5,10 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import socket
 import threading
 import time
 import unittest
-from functools import partial
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -24,8 +21,7 @@ from backend import auth, storage
 from backend.main import create_app
 from backend.seed import prepare
 from tests.buyers import attach_order
-from tools.build_site import ACCOUNT_URL, SITE, build
-from tools.serve_site import CabinetPreview, PublicHandler
+from tools.build_site import CATALOG_PATH
 
 
 class BrowserCase(unittest.TestCase):
@@ -76,73 +72,196 @@ class BrowserCase(unittest.TestCase):
                     b => !b.clientWidth || b.innerText.trim() || b.getAttribute("aria-label"))"""))
 
 
-class PublicTests(BrowserCase):
-    """Проверяет отдельную статическую сборку под префиксом репозитория."""
+class LocalServer(BrowserCase):
+    """Проходит локальный путь от формы до очистки данных при выходе."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Создаёт временную копию и открывает её без серверного API."""
-        super().setUpClass()
-        build(account="")
+        """Поднимает Uvicorn на свободном порту с временной базой."""
+        storage.LOCAL.mkdir(exist_ok=True)
         root = Path(cls.enterClassContext(TemporaryDirectory(dir=storage.LOCAL)))
-        shutil.copytree(SITE, root / "buyer-cabinet")
-        shutil.copytree(SITE, root, dirs_exist_ok=True)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(PublicHandler, directory=str(root)))
-        cls.url = f"http://127.0.0.1:{server.server_port}/buyer-cabinet/"
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        cls.addClassCleanup(server.server_close)
-        cls.addClassCleanup(server.shutdown)
+        cls.password = secrets.token_hex(16)
+        cls.second = secrets.token_hex(16)
+        cls.multi = secrets.token_hex(16)
+        database = root / "test.sqlite3"
+        asyncio.run(prepare(database, cls.password, cls.second))
+        asyncio.run(attach_order(database, storage.DEMO_EMAILS[1], "900002", 2))
+        asyncio.run(storage.register(database, "multi@example.com", auth.PASSWORDS.hash(cls.multi)))
+        asyncio.run(attach_order(database, "multi@example.com", "900003", 3))
+        asyncio.run(attach_order(database, "multi@example.com", "900004", 3))
+        cls.employee = secrets.token_hex(18)
+        asyncio.run(storage.create_manager(database, "manager@example.com", auth.PASSWORDS.hash(cls.employee)))
+        # Синхронный Playwright открывает свой цикл событий в этом потоке.
+        super().setUpClass()
+        sock = cls.enterClassContext(socket.socket())
+        sock.bind(("127.0.0.1", 0))
+        cls.origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        settings = auth.Settings(secrets.token_hex(32), cls.origin, True, database,
+                                 namespace="buyer:browser:" + uuid4().hex + ":")
+        config = uvicorn.Config(create_app(settings), access_log=False, log_level="critical", ws="none")
+        cls.server = uvicorn.Server(config)
+        thread = threading.Thread(target=cls.server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        cls.addClassCleanup(thread.join, 10)
+        cls.addClassCleanup(setattr, cls.server, "should_exit", True)
+        for _ in range(150):
+            if cls.server.started:
+                return
+            time.sleep(0.1)
+        raise RuntimeError("Тестовый сервер не запущен")
 
+    def credentials(self, page: Page, email: str, password: str) -> None:
+        """Заполняет два общих поля формы."""
+        page.fill("[name=email]", email)
+        page.fill("[name=password]", password)
+
+
+    def sign_in(self, page: Page, email: str, password: str) -> None:
+        """Вводит данные и дожидается ответа о профиле."""
+        self.credentials(page, email, password)
+        page.click("#credentials button")
+        expect(page.locator("#profileMenu p")).to_have_text(email)
+
+    def new_buyer(self, nick: str) -> None:
+        """Регистрирует нового покупателя с формы входа."""
+        page = self.page
+        page.goto(self.origin + "/account")
+        self.act(page, "register")
+        email = nick + "@example.com"
+        self.credentials(page, email, self.password)
+        page.fill("[name=confirmation]", self.password)
+        page.click("#credentials button")
+        expect(page.locator("#notice")).to_contain_text("Войдите")
+        self.sign_in(page, email, self.password)
+        expect(page.locator(".registry-count")).to_have_text("Всего 0")
+
+    def act(self, page: Page, action: str, area: str = "") -> None:
+        """Нажимает видимую кнопку в выбранной области."""
+        page.locator(f'{area} [data-act="{action}"]:visible'.strip()).first.click()
+
+    def exit_profile(self, page: Page) -> None:
+        """Выходит через меню учётной записи."""
+        self.act(page, "profile")
+        self.act(page, "logout")
+        expect(page.locator("#notice")).to_contain_text("Вы вышли")
+
+    def open_card(self, page: Page, number: str) -> None:
+        """Открывает именно выбранную заявку."""
+        self.act(page, "order:" + number, ".registry-row")
+        expect(page.locator("h1")).to_contain_text(number)
+
+    def separate(self, nick: str, password: str) -> Page:
+        """Создаёт дополнительный браузерный контекст со своим хранилищем cookie."""
+        context = self.browser.new_context(viewport={"width": 1440, "height": 960})
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.set_default_timeout(4500)
+        page.on("pageerror", lambda _: self.errors.append("javascript"))
+        page.on("console", self.check_console)
+        page.goto(self.origin + "/account")
+        self.sign_in(page, nick, password)
+        return page
+
+    def download(self, page: Page, number: str) -> bytes:
+        """Получает настоящий файл из текущей карточки."""
+        with page.expect_download(timeout=5000) as event:
+            self.act(page, "download:" + number, ".bill-summary")
+        self.assertEqual(event.value.suggested_filename, f"invoice-{number}.pdf")
+        return event.value.path().read_bytes()
+
+    def select(self, *keys: int) -> None:
+        """Выбирает варианты кнопками товаров в списке."""
+        for key in keys:
+            self.act(self.page, f"add:product-{key}", "#goods")
+
+    def confirm(self) -> str:
+        """Сравнивает номер сервера с карточкой, открывшейся после подтверждения."""
+        with self.page.expect_response(lambda r: r.url.endswith("/api/orders") and r.request.method == "POST") as event:
+            self.act(self.page, "create")
+        self.assertEqual(event.value.status, 201)
+        number = event.value.json()["number"]
+        expect(self.page.locator("h1")).to_contain_text(number)
+        expect(self.page.locator(".bill-summary")).to_contain_text("Счёт не выставлен")
+        expect(self.page.locator("[data-act^=download]")).to_have_count(0)
+        return number
+
+
+class GuestTests(LocalServer):
+    """Проверяет общие экраны покупателя без регистрации и переход к личным данным."""
 
     def visit(self, root: bool = False) -> None:
-        """Сверяет корень и путь репозитория без запросов к приватным ресурсам."""
-        requests = []
-        url = self.url.removesuffix("buyer-cabinet/") if root else self.url
-        self.page.on("request", lambda req: requests.append(req.url))
-        self.page.goto(url)
-        expect(self.page.locator(".amount")).to_have_text("131 786 ₽")
-        expect(self.page.locator("tbody tr")).to_have_count(10)
-        self.assertFalse(any("/api/" in item or not item.startswith(url) for item in requests))
-        expect(self.page.locator("a[href*='account']")).to_have_count(0)
-
-    def test_public_link(self) -> None:
-        """Проверяет кнопку по HTTPS и независимую загрузку заявки без запросов к кабинету."""
-        build()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(PublicHandler, directory=str(SITE)))
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        address = f"http://127.0.0.1:{server.server_port}/"
+        """Открывает учебную заявку в общем кабинете без приватных запросов."""
         page = self.page
         requests = []
-        page.on("request", lambda r: requests.append(r.url))
-        page.goto(address + "?account=https://example.org/")
+        page.on("request", lambda req: requests.append(req.url))
+        if root:
+            page.goto(self.origin)
+            self.act(page, "list", "nav")
+            self.open_card(page, "853933")
+        else:
+            page.goto(self.origin + "/account#order/853933")
         expect(page.locator(".amount")).to_have_text("131 786 ₽")
-        link = page.locator("#header .accent")
-        self.assertTrue(ACCOUNT_URL.startswith("https://"))
-        for width in (360, 390, 1440):
-            page.set_viewport_size({"width": width, "height": 840})
-            expect(link).to_be_visible()
-            expect(link).to_have_attribute("href", ACCOUNT_URL)
-            expect(link).to_have_text("Личный кабинет")
-            self.assertEqual(page.evaluate("document.documentElement.scrollWidth"), width)
-        self.assertFalse(any("/api/" in url or not url.startswith(address) for url in requests))
+        expect(page.locator("tbody tr")).to_have_count(10)
+        expect(page.locator("nav .nav-link")).to_have_text(["Мои заявки", "Каталог", "Счета"])
+        self.assertFalse(any("/api/orders" in url or "/api/manager" in url for url in requests))
 
-    def test_account_link(self) -> None:
-        """Добавляет ссылку лишь в совместном локальном режиме без изменения сборки."""
-        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(CabinetPreview, directory=str(SITE)))
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.page.goto(f"http://127.0.0.1:{server.server_port}/")
-        expect(self.page.locator("#header .accent")).to_have_attribute("href", "http://127.0.0.1:8053/account")
-        expect(self.page.locator(".amount")).to_have_text("131 786 ₽")
-        self.check_widths(self.page)
-        self.page.goto(self.url)
-        expect(self.page.locator("#header .accent")).to_have_count(0)
-        self.assertNotIn("127.0.0.1", (SITE / "index.html").read_text(encoding="utf-8"))
-        self.assertFalse(self.errors)
+    def test_canonical_link(self) -> None:
+        """Обе входные страницы и обновление открывают каталог с доступным меню."""
+        page = self.page
+        for path in ("/", "/index.html", CATALOG_PATH):
+            page.goto(self.origin + path)
+            expect(page.locator("#goods .goods-title")).to_have_count(10)
+            self.assertEqual(page.url, self.origin + CATALOG_PATH)
+            page.reload()
+            expect(page.locator("nav .nav-link")).to_have_text(["Мои заявки", "Каталог", "Счета"])
+            expect(page.locator("#header .accent")).to_have_text("Новая заявка")
+            expect(page.locator("nav [aria-current]")).to_have_text("Каталог")
+        self.check_widths(page)
+        self.act(page, "bills", "nav")
+        expect(page.locator(".ref")).to_contain_text("DEMO-853933")
+        with page.expect_download() as invoice:
+            self.act(page, "download:853933")
+        self.assertEqual(invoice.value.suggested_filename, "invoice-demo.pdf")
+        self.act(page, "catalog", ".headright")
+        expect(page.locator("#goods")).to_be_visible()
+        self.act(page, "list", "nav")
+        expect(page.locator(".registry-count")).to_have_text("Всего 1")
+        self.act(page, "catalog", "nav")
+        expect(page.locator("#goods")).to_be_visible()
+        page.go_back()
+        expect(page.locator("h1")).to_have_text("Мои заявки")
+        page.go_forward()
+        expect(page.locator("#goods")).to_be_visible()
 
+    def test_guest_to_buyer(self) -> None:
+        """Сохраняет выбранные товары при входе и отделяет личные документы от примера."""
+        page = self.page
+        page.goto(self.origin + CATALOG_PATH)
+        self.select(2, 2)
+        self.act(page, "review", "#basket")
+        self.act(page, "signin", ".confirm-block")
+        self.act(page, "register")
+        email = "fromcart@example.com"
+        self.credentials(page, email, self.password)
+        page.fill("[name=confirmation]", self.password)
+        page.click("#credentials button")
+        expect(page.locator("#notice")).to_contain_text("Войдите")
+        self.sign_in(page, email, self.password)
+        expect(page.locator(".review-line input")).to_have_value("2")
+        self.act(page, "list", "nav")
+        expect(page.locator(".registry-count")).to_have_text("Всего 0")
+        self.act(page, "bills", "nav")
+        expect(page.locator(".registry-count")).to_have_text("Всего 0")
+        self.assertNotIn("853933", page.text_content("body"))
+        self.act(page, "review", ".headright")
+        self.confirm()
+        page.goto(self.origin)
+        expect(page.locator("#goods")).to_be_visible()
+        expect(page.locator("#header .accent")).to_have_text("Новая заявка")
+        self.act(page, "list", "nav")
+        expect(page.locator(".registry-count")).to_have_text("Всего 1")
+        self.assertNotIn("853933", page.text_content("body"))
+        self.exit_profile(page)
 
     def test_layout(self) -> None:
         """Проверяет обе точки входа, все изображения и возврат фокуса из диалога."""
@@ -224,7 +343,7 @@ class PublicTests(BrowserCase):
         data["totalKopecks"] += 1
         for code in (503, 200):
             self.page.route("**/order.json", lambda r: r.fulfill(status=code, json=data), times=1)
-            self.page.goto(self.url)
+            self.page.goto(self.origin + "/account#order/853933")
             expect(self.page.locator(".problem")).to_contain_text("Не удалось")
             self.page.click(".problem button")
             expect(self.page.locator(".amount")).to_have_text("131 786 ₽")
@@ -242,121 +361,6 @@ class PublicTests(BrowserCase):
         expect(self.page.locator("tbody")).to_contain_text("<em>Труба</em>")
         expect(self.page.locator("tbody em")).to_have_count(0)
         expect(self.page.locator("tbody")).to_contain_text("2 038,01 ₽")
-
-
-class LocalServer(BrowserCase):
-    """Проходит локальный путь от формы до очистки данных при выходе."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        """Поднимает Uvicorn на свободном порту с временной базой."""
-        storage.LOCAL.mkdir(exist_ok=True)
-        root = Path(cls.enterClassContext(TemporaryDirectory(dir=storage.LOCAL)))
-        cls.password = secrets.token_hex(16)
-        cls.second = secrets.token_hex(16)
-        cls.multi = secrets.token_hex(16)
-        database = root / "test.sqlite3"
-        asyncio.run(prepare(database, cls.password, cls.second))
-        asyncio.run(attach_order(database, storage.DEMO_EMAILS[1], "900002", 2))
-        asyncio.run(storage.register(database, "multi@example.com", auth.PASSWORDS.hash(cls.multi)))
-        asyncio.run(attach_order(database, "multi@example.com", "900003", 3))
-        asyncio.run(attach_order(database, "multi@example.com", "900004", 3))
-        cls.employee = secrets.token_hex(18)
-        asyncio.run(storage.create_manager(database, "manager@example.com", auth.PASSWORDS.hash(cls.employee)))
-        # Синхронный Playwright открывает свой цикл событий в этом потоке.
-        super().setUpClass()
-        sock = cls.enterClassContext(socket.socket())
-        sock.bind(("127.0.0.1", 0))
-        cls.origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        settings = auth.Settings(secrets.token_hex(32), cls.origin, True, database,
-                                 namespace="buyer:browser:" + uuid4().hex + ":")
-        config = uvicorn.Config(create_app(settings), access_log=False, log_level="critical", ws="none")
-        cls.server = uvicorn.Server(config)
-        thread = threading.Thread(target=cls.server.run, kwargs={"sockets": [sock]}, daemon=True)
-        thread.start()
-        cls.addClassCleanup(thread.join, 10)
-        cls.addClassCleanup(setattr, cls.server, "should_exit", True)
-        for _ in range(150):
-            if cls.server.started:
-                return
-            time.sleep(0.1)
-        raise RuntimeError("Тестовый сервер не запущен")
-
-    def credentials(self, page: Page, email: str, password: str) -> None:
-        """Заполняет два общих поля формы."""
-        page.fill("[name=email]", email)
-        page.fill("[name=password]", password)
-
-
-    def sign_in(self, page: Page, email: str, password: str) -> None:
-        """Вводит данные и дожидается ответа о профиле."""
-        self.credentials(page, email, password)
-        page.click("#credentials button")
-        expect(page.locator("#profileMenu p")).to_have_text(email)
-
-    def new_buyer(self, nick: str) -> None:
-        """Регистрирует нового покупателя через переход с публичной страницы."""
-        page = self.page
-        page.goto(self.origin)
-        page.click("#header .accent")
-        self.act(page, "register")
-        email = nick + "@example.com"
-        self.credentials(page, email, self.password)
-        page.fill("[name=confirmation]", self.password)
-        page.click("#credentials button")
-        expect(page.locator("#notice")).to_contain_text("Войдите")
-        self.sign_in(page, email, self.password)
-        expect(page.locator(".registry-count")).to_have_text("Всего 0")
-
-    def act(self, page: Page, action: str, area: str = "") -> None:
-        """Нажимает видимую кнопку в выбранной области."""
-        page.locator(f'{area} [data-act="{action}"]:visible'.strip()).first.click()
-
-    def exit_profile(self, page: Page) -> None:
-        """Выходит через меню учётной записи."""
-        self.act(page, "profile")
-        self.act(page, "logout")
-        expect(page.locator("#notice")).to_contain_text("Вы вышли")
-
-    def open_card(self, page: Page, number: str) -> None:
-        """Открывает именно выбранную заявку."""
-        self.act(page, "order:" + number, ".registry-row")
-        expect(page.locator("h1")).to_contain_text(number)
-
-    def separate(self, nick: str, password: str) -> Page:
-        """Создаёт дополнительный браузерный контекст со своим хранилищем cookie."""
-        context = self.browser.new_context(viewport={"width": 1440, "height": 960})
-        self.addCleanup(context.close)
-        page = context.new_page()
-        page.set_default_timeout(4500)
-        page.on("pageerror", lambda _: self.errors.append("javascript"))
-        page.on("console", self.check_console)
-        page.goto(self.origin + "/account")
-        self.sign_in(page, nick, password)
-        return page
-
-    def download(self, page: Page, number: str) -> bytes:
-        """Получает настоящий файл из текущей карточки."""
-        with page.expect_download(timeout=5000) as event:
-            self.act(page, "download:" + number, ".bill-summary")
-        self.assertEqual(event.value.suggested_filename, f"invoice-{number}.pdf")
-        return event.value.path().read_bytes()
-
-    def select(self, *keys: int) -> None:
-        """Выбирает варианты кнопками товаров в списке."""
-        for key in keys:
-            self.act(self.page, f"add:product-{key}", "#goods")
-
-    def confirm(self) -> str:
-        """Сравнивает номер сервера с карточкой, открывшейся после подтверждения."""
-        with self.page.expect_response(lambda r: r.url.endswith("/api/orders") and r.request.method == "POST") as event:
-            self.act(self.page, "create")
-        self.assertEqual(event.value.status, 201)
-        number = event.value.json()["number"]
-        expect(self.page.locator("h1")).to_contain_text(number)
-        expect(self.page.locator(".bill-summary")).to_contain_text("Счёт не выставлен")
-        expect(self.page.locator("[data-act^=download]")).to_have_count(0)
-        return number
 
 
 class LocalTests(LocalServer):
@@ -746,7 +750,7 @@ class CreationTests(LocalServer):
         expect(p.locator(".registry-count")).to_have_text("Всего 2")
 
     def test_order_list(self) -> None:
-        """Проверяет счётчик, историю, прямые ссылки и отдельный публичный пример."""
+        """Проверяет счётчик, историю, прямые ссылки и возврат в каталог."""
         self.new_buyer("list")
         p = self.page
         numbers = []
@@ -770,9 +774,10 @@ class CreationTests(LocalServer):
             p.reload()
             expect(p.locator("h1")).to_contain_text(number)
             p.click("button.brand")
-        p.click(".reference-order a")
-        expect(p.locator("h1")).to_contain_text("853933")
+        self.assertNotIn("853933", p.text_content("body"))
         p.click("#header .accent")
+        expect(p.locator("#goods")).to_be_visible()
+        self.act(p, "list", "nav")
         expect(p.locator(".registry-count")).to_have_text("Всего 3")
 
     def test_draft_logout(self) -> None:
@@ -913,7 +918,10 @@ class WorkflowTests(LocalServer):
         self.act(b, "refresh")
         expect(b.locator(".ref")).to_have_text("Заявка № 900002")
         a.goto(self.origin)
-        expect(a.locator(".amount")).to_have_text("131 786 ₽")
+        expect(a.locator("#goods")).to_be_visible()
+        self.assertEqual(a.url, self.origin + CATALOG_PATH)
+        self.act(a, "bills", "nav")
+        expect(a.locator(".registry-count")).to_have_text("Всего 2")
 
     def test_conflict(self) -> None:
         """При конфликте вкладок предлагает заново прочитать сохранённую версию."""

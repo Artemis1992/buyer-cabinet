@@ -12,7 +12,7 @@ from fastapi import Request
 
 from backend import auth, storage
 from backend.main import create_app
-from tools.build_site import public_html
+from tools.build_site import ACCOUNT_URL, CATALOG_PATH, redirect_html
 
 
 class CloudTests(unittest.IsolatedAsyncioTestCase):
@@ -36,6 +36,12 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(auth.Settings.environment(False), config)
             with self.assertRaises(ValueError):
                 auth.Settings.environment(True)
+            os.environ["BUYER_ORIGIN"] = self.origin + CATALOG_PATH
+            self.assertEqual(auth.Settings.environment(False), config)
+            for suffix in ("/account", "/account#list", "?redirect=123", ".evil.example" + CATALOG_PATH):
+                os.environ["BUYER_ORIGIN"] = self.origin + suffix
+                with self.assertRaises(ValueError):
+                    auth.Settings.environment(False)
         self.assertTrue(config.secure)
         self.assertNotIn(config.secret, repr(config))
         self.assertNotIn(config.redis_url, repr(config))
@@ -85,12 +91,11 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(auth.client_address(Request({**scope, "headers": headers[:2]})), "10.0.0.1")
 
     def test_static_link(self) -> None:
-        """Допускает только точный HTTPS-адрес кабинета без параметров и HTML-вставок."""
-        html = '<html lang="ru" data-mode="static">'
-        link = self.origin + "/account"
-        self.assertEqual(public_html(html, ""), html)
-        self.assertIn(f'data-mode="static" data-account="{link}"', public_html(html, link))
-        for value in (self.origin, link + "?redirect=1", link + '"', link + "#test",
-                      "https://example.org/account", "http://localhost/account"):
-            with self.assertRaises(ValueError):
-                public_html(html, value)
+        """Старые закладки переводят сразу в каталог, без второй реализации."""
+        html = redirect_html()
+        self.assertEqual(CATALOG_PATH, "/account#catalog")
+        self.assertEqual(ACCOUNT_URL, "https://web-production-5a987f24.up.railway.app/account#catalog")
+        self.assertIn(f'content="0; url={ACCOUNT_URL}"', html)
+        self.assertIn(f'href="{ACCOUNT_URL}"', html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn("853933", html)

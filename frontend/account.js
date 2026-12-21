@@ -1,15 +1,18 @@
 /** Сеанс, навигация по кабинету и списки заявок одной учётной записи. */
-import {header, main, dialog, icon, esc, rub, button, signal, release, steps, wordmark, modal} from './ui.js';
+import {header, main, dialog, icon, esc, rub, button, signal, release, steps, wordmark, modal, saveFile} from './ui.js';
 import {api, cancelRequests} from './api.js';
 import {setOrder, orderAction} from './order.js';
 import {clearCart, cartSize, setProducts, requestedItems, drawCatalog, drawReview, catalogAction, variant} from './catalog.js';
 import {showWork, workAction, clearWork, unsaved} from './manager.js';
+import {loadSource, readOriginalInvoice} from './materials.js';
 
 const channel=new BroadcastChannel('buyer-session');
 let profile=null, pendingProfile=null, order=null, screen='', busy=false, revision=0;
 const manager=()=>profile?.role==='manager';
 const listPath=()=>manager()?'manager/orders':'orders';
-const publicLink='<a class="link" href="./">Заявка № 853933</a>';
+// Гостю доступны только каталог и учебные материалы. Сервер отдельно проверяет личные данные.
+const guest=Object.freeze({role:'guest'});
+const guestScreens=['catalog','list','bills','review','order/853933'];
 
 /** Убирает закрытые данные до любого запроса на смену экрана. */
 function conceal(end=false){
@@ -42,10 +45,17 @@ function lock(value){
 /** В шапке доступны только действия подтверждённой сервером роли. */
 function drawHeader(){
   if(!profile){
-    header.innerHTML=`<div class="wrap head public-head"><a class="brand" href="./">${wordmark}</a>${publicLink}</div>`;
+    header.innerHTML=`<div class="wrap head auth-head">${button('browse',wordmark,'brand')}
+      ${button('browse','К каталогу','link')}</div>`;
     return;
   }
   const buyer=!manager();
+  const user=profile===guest?button('signin','Войти','guest-login'):`<div class="rolebox">
+    ${button('profile',icon(buyer?'user':'people')+'<span>'+(buyer?'Покупатель':'Менеджер')+'</span>'+icon('down',16),
+      'role','aria-label="Профиль" aria-expanded="false" aria-controls="profileMenu"')}
+    <div id="profileMenu" hidden><p>${esc(profile.email)}</p>
+      ${button('logout','Выйти','menuitem')}</div>
+  </div>`;
   const tabs=buyer?[['list','Мои заявки'],['catalog','Каталог'],['bills','Счета']]:[['list','Входящие']];
   const selected=screen.startsWith('order/')?'list':screen==='review'?'catalog':screen;
   const start=cartSize()?['review',icon('cart')+'<span>Моя заявка · '+cartSize()+'</span>','Моя заявка, перейти к проверке']:
@@ -56,18 +66,15 @@ function drawHeader(){
       id===selected?'aria-current="page"':'')).join('')}</nav>
     <div class="headright">
       ${buyer?button(start[0],start[1],'btn accent','aria-label="'+start[2]+'"'):''}
-      <div class="rolebox">
-        ${button('profile',icon(buyer?'user':'people')+'<span>'+(buyer?'Покупатель':'Менеджер')+'</span>'+icon('down',16),
-          'role','aria-label="Профиль" aria-expanded="false" aria-controls="profileMenu"')}
-        <div id="profileMenu" hidden><p>${esc(profile.email)}</p>
-          ${button('logout','Выйти','menuitem')}</div>
-      </div>
+      ${user}
     </div></div>`;
 }
 
 /** Открывает форму входа без восстановления пароля или закрытых данных в разметке. */
 function login(register=false,note=''){
-  conceal(true);
+  // При входе из гостевого каталога выбор хранится только в этой вкладке.
+  conceal(location.hash!=='#login');
+  profile=null;
   drawHeader();
   const title=register?'Регистрация':'Вход в кабинет';
   document.title=title+' · Поток';
@@ -95,7 +102,7 @@ function expired(){
 function problem(message,action='retry'){
   main.innerHTML=`<section class="wrap problem" role="alert"><h1>Не удалось загрузить данные</h1>
     <p>${esc(message)}</p>${button(action,action==='logout'?'Повторить выход':'Повторить','btn primary')}
-    ${profile?button('list',manager()?'Входящие':'Мои заявки'):publicLink}</section>`;
+    ${profile?button('list',manager()?'Входящие':'Мои заявки'):''}</section>`;
 }
 
 /** Позволяет различить неверный пароль и завершение сеанса. */
@@ -118,6 +125,11 @@ main.addEventListener('submit',async event=>{
     if(run!==revision)return;
     if(register)return login(false,reply.detail);
     profile=reply;
+    if(manager())clearCart();
+    if(location.hash==='#login'){
+      const target=manager()?'list':cartSize()?'review':'catalog';
+      history.replaceState(null,'',address(target));
+    }
     channel.postMessage('changed');
     await show();
   }catch(error){
@@ -137,7 +149,7 @@ function drawList(orders){
   document.title=title+' · Поток';
   const rows=list.map(o=>{
     const stage=!o.started?0:!o.processedCount?1:o.totalCount===o.processedCount?3:2;
-    const date=o.created?new Date(o.created).toLocaleDateString('ru-RU',
+    const date=profile===guest?'Пример':o.created?new Date(o.created).toLocaleDateString('ru-RU',
       {day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'}):'Дата не указана';
     const start=manager()&&!o.assigned&&stage!==3;
     const open=start?'Взять в работу':manager()&&stage!==3?'Продолжить подбор':'Открыть';
@@ -157,7 +169,8 @@ function drawList(orders){
       <div class="reg-action">${bills?button('download:'+o.number,icon('invoice')+' Скачать счёт PDF'):
         button((start?'begin:':'order:')+o.number,open)}</div></div>`;
   }).join('');
-  const caption=bills?'Учебные документы. Не для оплаты.':manager()?
+  const caption=profile===guest?
+    'Гостевой режим. Показаны учебные данные. '+button('signin','Войти в свой кабинет','link'):bills?'Учебные документы. Не для оплаты.':manager()?
     'Свободные заявки и заявки, которые вы взяли в работу.':'Выберите заявку для просмотра состава и предложения.';
   main.innerHTML=`<section class="wrap reg">
     <div class="registry-title"><h1>${title}</h1><span class="registry-count">Всего ${list.length}</span>
@@ -167,12 +180,12 @@ function drawList(orders){
       <span>${bills?'Оплата':'Обработка'}</span><span>Сумма</span><span></span></div>
     ${rows||'<div class="empty">'+(bills?'Здесь появятся выставленные счета.':'Заявок пока нет.')+'</div>'}
     ${manager()||bills?'':button('catalog',icon('plus')+'Новая заявка','btn primary')}
-    <div class="reference-order">Публичный просмотр ${publicLink}</div>
   </section>`;
 }
 /** Разрешает только маршруты своей роли. Роль нельзя выбрать адресом страницы. */
 function locationScreen(){
   const hash=location.hash.slice(1);
+  if(profile===guest&&!guestScreens.includes(hash))return 'catalog';
   if(/^order\/[0-9]{1,16}$/.test(hash))return hash;
   return !manager()&&['catalog','bills','review'].includes(hash)?hash:'list';
 }
@@ -184,9 +197,13 @@ async function restore(changed=false){
   if(document.hidden)return;
   const run=revision;
   try{
-    const actual=await api('auth/session');
+    let actual=await api('auth/session');
     if(run!==revision)return;
-    if(!actual)return previous?expired():login();
+    if(!actual){
+      if(previous&&previous!==guest)return expired();
+      if(!guestScreens.includes(location.hash.slice(1)))return login();
+      actual=guest;
+    }
     if(previous&&(previous.email!==actual.email||previous.role!==actual.role)){
       history.replaceState(null,'','/account');
       return restore(true);
@@ -196,7 +213,14 @@ async function restore(changed=false){
     await show(true);
   }catch(error){
     if(run!==revision)return;
-    if(error.status===401)return expired();
+    if(error.status===401){
+      if((!previous||previous===guest)&&guestScreens.includes(location.hash.slice(1))){
+        pendingProfile=null;
+        profile=guest;
+        return show(true);
+      }
+      return expired();
+    }
     // При сбое связи скрываем данные и сохраняем корзину до проверки владельца.
     pendingProfile=previous;
     profile=null;
@@ -217,14 +241,24 @@ async function show(keep=false){
   drawHeader();
   main.innerHTML='<p class="wrap problem" role="status">Загружаем данные…</p>';
   try{
-    if(screen==='list'||screen==='bills'){
+    if(profile===guest&&['list','bills','order/853933'].includes(screen)){
+      const [source]=await loadSource();
+      if(run!==revision)return;
+      if(screen.startsWith('order/')){
+        document.title='Заявка № '+source.number+' · Поток';
+        order={...source,locked:true,started:true,items:source.items.map(i=>({...i,sourceItemId:i.id}))};
+        setOrder(order);
+      }else{
+        drawList([{...source,started:true,preview:source.items.slice(0,2),invoiceNumber:source.invoice.number}]);
+      }
+    }else if(screen==='list'||screen==='bills'){
       const rows=await api(listPath());
       if(run!==revision)return;
       drawList(rows);
     }else{
-      const products=await api('products');
+      const products=await api(profile===guest?'catalog':'products');
       if(run!==revision)return;
-      setProducts(products,route,drawHeader);
+      setProducts(products,route,drawHeader,profile===guest);
       if(screen.startsWith('order/')){
         const number=screen.split('/')[1];
         const record=await api(listPath()+'/'+number);
@@ -251,7 +285,7 @@ async function show(keep=false){
   }
 }
 
-const address=to=>'/account'+(to==='list'?'':'#'+to);
+const address=to=>'/account'+(to==='list'&&profile!==guest?'':'#'+to);
 const canLeave=()=>!unsaved()||confirm('Выйти без сохранения изменений предложения?');
 
 /** В истории остаётся только экран и номер документа. */
@@ -281,6 +315,14 @@ async function logout(){
 
 /** Обрабатывает действия кабинета в одном месте, включая повторную отправку. */
 async function action(name,value,target){
+  if(name==='browse'){
+    history.pushState(null,'',address('catalog'));
+    return restore();
+  }
+  if(name==='signin'&&profile===guest){
+    history.pushState(null,'',address('login'));
+    return login();
+  }
   if(name==='register'||name==='login')return login(name==='register');
   if(name==='session')return restore();
   if(name==='logout')return logout();
@@ -295,6 +337,16 @@ async function action(name,value,target){
   if(name==='order')return route('order/'+value);
   if(name==='refresh'||name==='retry')return route(screen,true);
   if(name==='requestPdf')return api('orders/'+value+'/pdf');
+  if(name==='download'&&profile===guest){
+    const run=revision;
+    try{
+      const data=await readOriginalInvoice();
+      if(run===revision)saveFile(data,'invoice-demo.pdf');
+    }catch{
+      if(run===revision)signal('Не удалось скачать счёт. Повторите попытку.');
+    }
+    return;
+  }
   if(name==='download')return api('orders/'+value+'/invoice');
   if(name==='copy'&&manager()){
     const number=screen.split('/')[1];
@@ -303,7 +355,7 @@ async function action(name,value,target){
     return;
   }
   if(manager())return workAction(name,value,route);
-  if(name==='create'){
+  if(name==='create'&&profile!==guest){
     if(screen!=='review'||!cartSize())return;
     const saved=await api('orders',{items:requestedItems()});
     clearCart();
@@ -357,7 +409,7 @@ document.addEventListener('keydown',event=>{
   if(event.key==='Escape')hideProfile();
 });
 window.addEventListener('popstate',()=>{
-  if(!profile)return;
+  if(!profile||profile===guest)return restore();
   if(canLeave())show();
   else history.pushState(null,'',address(screen));
 });

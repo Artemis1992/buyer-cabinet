@@ -5,7 +5,6 @@ import {main, icon, esc, rub, countText, button, productName, pic, signal, steps
 let order = null;
 let historyStep = null;
 let search = '', filter = 'all';
-const server = document.documentElement.dataset.mode === 'server';
 
 /** Новая карточка не наследует фильтры другой заявки. */
 export function setOrder(value) {
@@ -84,8 +83,8 @@ function drawOrder(){
   const o=snapshot(order);
   main.innerHTML=`<div class="overview"><div class="wrap summary">
       <div class="about">
-        ${o.locked ? (server ? '<a class="link account-back" href="./account">Личный кабинет</a>' : '') :
-          button('list','‹ Мои заявки','link account-back')+' '+button('refresh','Обновить','link account-back')}
+        ${button('list','‹ Мои заявки','link account-back')}
+        ${o.locked?'':button('refresh','Обновить','link account-back')}
         ${orderTitle(o)}${profile(o)}
         ${meter(o)}
         <div class="guidance">${guidance(o)}

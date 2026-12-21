@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import os
 import secrets
 import socket
 import subprocess
@@ -25,6 +26,7 @@ async def docker(*args: str) -> str:
     return result.stdout.strip()
 
 
+@unittest.skipUnless(os.getenv("BUYER_ALLOW_TEST_CONTAINER") == "1", "Нужно разрешение на отдельный контейнер")
 class RedisOutageTests(unittest.IsolatedAsyncioTestCase):
     """Отдельный Redis позволяет проверить реальные обрывы без доступа к чужим ключам."""
 
@@ -86,7 +88,9 @@ class RedisOutageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(health.status_code, 503)
         self.assertEqual(health.json(), {"sqlite": True, "redis": False})
         self.assertEqual((await client.get("/health/live")).status_code, 200)
-        self.assertEqual((await client.get("/")).status_code, 200)
+        self.assertEqual((await client.get("/")).status_code, 307)
+        self.assertEqual((await client.get("/account")).status_code, 200)
+        self.assertEqual((await client.get("/api/catalog")).status_code, 200)
         self.assertEqual((await client.get("/materials/order.json")).status_code, 200)
         self.assertEqual((await client.get("/api/me")).status_code, 503)
         self.assertEqual((await client.get("/api/orders/" + order.json()["number"] + "/pdf")).status_code, 503)

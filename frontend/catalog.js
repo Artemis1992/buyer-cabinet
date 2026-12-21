@@ -3,7 +3,7 @@ import {main, dialog, esc, button, icon, productName, pic, countText, signal, mo
 
 let goods = [], extras = [], cart = {};
 let cat='', dn='', extra='', q='';
-let route, drawHeader;
+let route, drawHeader, guest=false;
 
 /** Сброс при выходе из профиля или успешной отправке. */
 export function clearCart(){
@@ -13,7 +13,8 @@ export function clearCart(){
 }
 
 /** Переводит ответ API в представление размеров и меток на карточках. */
-export function setProducts(products, navigate, header){
+export function setProducts(products, navigate, header, guestView=false){
+  guest=guestView;
   route=navigate;
   drawHeader=header;
   // Если каталог поменялся во время выбора, строку всё ещё можно удалить.
@@ -205,8 +206,9 @@ export function drawReview(){
     <div class="review-head between"><h2>Товары</h2><b data-quantity-total>${countText(cartSize())} · ${units()}</b></div>
     ${cartItems().map(g=>`<div class="review-line">${pic(g.sourceItemId)}${description(g)}${stepper(g)}<strong data-subtotal="${g.id}">${lineCost(g)}</strong>${button('remove:'+g.id,icon('trash',19),'copy','aria-label="Удалить позицию"')}</div>`).join('')}
     <div class="estimate" aria-live="polite">${estimateText()}</div>
-    <div class="confirm-block"><p>Окончательную стоимость подтвердит менеджер. После подтверждения заявка появится во входящих у менеджера.</p>
-    ${button('create','Подтвердить заявку','btn primary')}</div>
+    <div class="confirm-block"><p>${guest?'Чтобы отправить заявку, войдите или зарегистрируйтесь. Выбранные товары сохранятся в этой вкладке.':
+      'Окончательную стоимость подтвердит менеджер. После подтверждения заявка появится во входящих у менеджера.'}</p>
+    ${guest?button('signin','Войти и продолжить','btn primary'):button('create','Подтвердить заявку','btn primary')}</div>
     ${button('catalog','Отмена','link back')}
     </section>`;
 }

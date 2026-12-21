@@ -19,7 +19,7 @@ from redis.exceptions import RedisError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import Receive, Scope, Send
 
-from tools.build_site import FRONTEND
+from tools.build_site import CATALOG_PATH, FRONTEND
 
 from . import auth, catalog, processing, storage
 from .invoice_pdf import render_request
@@ -195,13 +195,18 @@ def create_app(settings: auth.Settings) -> FastAPI:
                 return None
             raise
 
+    @app.get("/api/catalog")
+    async def public_catalog() -> list[catalog.Product]:
+        """Отдаёт гостю только поля покупателя из того же каталога."""
+        return [catalog.Product(**{key: getattr(p, key) for key in catalog.Product.model_fields})
+                for p in app.state.products.values()]
+
     @app.get("/api/products")
     async def products(session: SessionDep) -> list[catalog.PricedProduct | catalog.Product]:
         """Передаёт ориентировочные цены покупателю и предложения поставщиков менеджеру."""
-        products = app.state.products.values()
         if session.profile.role == "manager":
-            return list(products)
-        return [catalog.Product(**{key: getattr(p, key) for key in catalog.Product.model_fields}) for p in products]
+            return list(app.state.products.values())
+        return await public_catalog()
 
     @app.get("/api/orders")
     async def orders(request: Request, session: Buyer) -> list[OrderSummary]:
@@ -254,16 +259,19 @@ def create_app(settings: auth.Settings) -> FastAPI:
 
     @app.get("/")
     @app.get("/index.html")
-    @app.get("/account")
-    async def home() -> HTMLResponse:
-        """Подключает закрытые маршруты только на сервере приложения."""
-        page = await asyncio.to_thread((PUBLIC / "index.html").read_text, encoding="utf-8")
-        return HTMLResponse(page.replace('data-mode="static"', 'data-mode="server"'))
+    async def home() -> RedirectResponse:
+        """Открывает каталог в единственном интерфейсе кабинета."""
+        return RedirectResponse(CATALOG_PATH)
 
     @app.get("/account/")
     async def account_slash() -> RedirectResponse:
         """Сохраняет разрешение относительных путей к модулям и шрифтам."""
         return RedirectResponse("/account")
+
+    @app.get("/account")
+    async def account() -> HTMLResponse:
+        """Загружает общую страницу гостя, покупателя и менеджера."""
+        return HTMLResponse(await asyncio.to_thread((PUBLIC / "index.html").read_text, encoding="utf-8"))
 
     @app.get("/materials/{name}")
     async def public_document(name: str) -> FileResponse:
@@ -275,7 +283,7 @@ def create_app(settings: auth.Settings) -> FastAPI:
     @app.get("/{asset:path}")
     async def asset(asset: str) -> FileResponse:
         """Разрешает только общие ресурсы «Потока» и модули кабинета."""
-        if asset not in (*FRONTEND, "account.js", "catalog.js", "manager.js", "api.js"):
+        if asset not in FRONTEND or asset == "index.html":
             raise HTTPException(404)
         return FileResponse(PUBLIC / asset)
 
