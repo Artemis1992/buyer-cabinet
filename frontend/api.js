@@ -24,6 +24,8 @@ async function send(path, data, method, signal) {
     signal:AbortSignal.any([signal,AbortSignal.timeout(18000)])};
   if (data !== undefined) {
     options.method = method;
+    // При no-referrer Firefox отправляет Origin: null. Своему API передаём только источник без пути.
+    options.referrerPolicy = 'strict-origin';
     options.headers = {'Content-Type':'application/json','X-Buyer-Action':'1'};
     options.body = JSON.stringify(data);
   }

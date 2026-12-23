@@ -15,13 +15,13 @@ from uuid import uuid4
 
 import pymupdf
 import uvicorn
-from playwright.sync_api import ConsoleMessage, Page, expect, sync_playwright
+from playwright.sync_api import ConsoleMessage, Page, Route, expect, sync_playwright
 
 from backend import auth, storage
-from backend.main import create_app
+from backend.main import PUBLIC, create_app
 from backend.seed import prepare
 from tests.buyers import attach_order
-from tools.build_site import CATALOG_PATH
+from tools.build_site import CATALOG_PATH, FRONTEND
 
 
 class BrowserCase(unittest.TestCase):
@@ -29,10 +29,10 @@ class BrowserCase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Выбирает установленный Edge или локальный Chromium Playwright."""
+        """Выбирает Firefox Playwright либо указанный канал Chromium."""
         engine = cls.enterClassContext(sync_playwright())
         channel = os.getenv("BUYER_BROWSER", "msedge")
-        cls.browser = engine.chromium.launch(channel=channel)
+        cls.browser = engine.firefox.launch() if channel == "firefox" else engine.chromium.launch(channel=channel)
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self) -> None:
@@ -70,6 +70,65 @@ class BrowserCase(unittest.TestCase):
                 self.assertEqual(overflow, [])
                 self.assertTrue(page.evaluate("""() => [...document.querySelectorAll("button")].every(
                     b => !b.clientWidth || b.innerText.trim() || b.getAttribute("aria-label"))"""))
+
+
+class RegistrationTests(BrowserCase):
+    """Проверяет заголовки настоящего браузера без запуска сервера и записи профилей."""
+
+    origin = "https://buyer.example"
+
+    def respond(self, route: Route) -> None:
+        """Отдаёт файлы кабинета с политикой страницы и имитирует только ответы API."""
+        path = route.request.url.removeprefix(self.origin + "/")
+        if path == "account":
+            route.fulfill(path=PUBLIC / "index.html", headers={"Referrer-Policy": "no-referrer"})
+        elif path in FRONTEND:
+            route.fulfill(path=PUBLIC / path)
+        elif path == "api/auth/session":
+            route.fulfill(body="null", content_type="application/json")
+        elif path == "api/auth/register":
+            route.fulfill(status=202, json={"detail": "Войдите со своим паролем."})
+        elif path == "api/auth/login":
+            route.fulfill(status=403, json={})
+        else:
+            route.abort()
+
+    def submit(self, action: str) -> None:
+        """Сверяет реальный источник запроса без чтения тела формы."""
+        with self.page.expect_response(self.origin + "/api/auth/" + action) as result:
+            self.page.click("#credentials button")
+        request = result.value.request
+        self.assertEqual(request.header_value("origin"), self.origin)
+        self.assertEqual(request.header_value("x-buyer-action"), "1")
+        self.assertIn(request.header_value("referer"), (None, self.origin + "/"))
+
+    def test_registration_link(self) -> None:
+        """Открывает ссылку повторно, проходит обе формы и проверяет подсказку при отказе."""
+        self.expected_failures = {403}
+        page = self.page
+        page.set_default_timeout(30000)
+        # При первом запуске Firefox загрузка процесса вкладки может занять больше минуты.
+        page.set_default_navigation_timeout(120000)
+        page.route("**/*", self.respond)
+        page.goto(self.origin + "/account#register", wait_until="domcontentloaded")
+        expect(page.locator("h1")).to_have_text("Регистрация")
+        page.reload()
+        password = secrets.token_urlsafe(18)
+        page.fill("[name=email]", "visitor@example.com")
+        page.fill("[name=password]", password)
+        page.fill("[name=confirmation]", password)
+        self.submit("register")
+        expect(page.locator("h1")).to_have_text("Вход в кабинет")
+        expect(page.locator("[name=email]")).to_have_value("visitor@example.com")
+        expect(page.locator("[name=password]")).to_have_value("")
+        page.fill("[name=password]", password)
+        self.submit("login")
+        expect(page.locator("#notice")).to_contain_text("Не удалось подтвердить адрес сайта")
+        expect(page.locator("[name=password]")).to_have_value("")
+        page.click("[data-act=register]")
+        expect(page).to_have_url(self.origin + "/account#register")
+        page.click("[data-act=login]")
+        expect(page).to_have_url(self.origin + "/account")
 
 
 class LocalServer(BrowserCase):

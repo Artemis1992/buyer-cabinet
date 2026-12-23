@@ -75,6 +75,21 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
             headers = {"Origin": "https://healthcheck.railway.app", "X-Buyer-Action": "1"}
             self.assertEqual((await client.post("/api/auth/login", headers=headers, json={})).status_code, 403)
 
+    async def test_auth_origin(self) -> None:
+        """Вход и регистрация требуют свой источник и защитный заголовок даже для гостя."""
+        app = create_app(self.config)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=self.origin) as client:
+            for action in ("register", "login"):
+                for headers in (
+                    {"X-Buyer-Action": "1"},
+                    {"X-Buyer-Action": "1", "Origin": "null"},
+                    {"X-Buyer-Action": "1", "Origin": "https://example.org"},
+                    {"Origin": self.origin},
+                ):
+                    with self.subTest(action=action, headers=headers):
+                        result = await client.post("/api/auth/" + action, headers=headers, json={})
+                        self.assertEqual(result.status_code, 403)
+
     def test_proxy(self) -> None:
         """Лимит учитывает только нормализованный адрес от внутреннего HTTPS-прокси."""
         app = create_app(self.config)

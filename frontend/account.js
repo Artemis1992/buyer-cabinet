@@ -71,9 +71,15 @@ function drawHeader(){
 }
 
 /** Открывает форму входа без восстановления пароля или закрытых данных в разметке. */
-function login(register=false,note=''){
+function login(register=false,note='',email=''){
+  if(register && location.hash!=='#register'){
+    history.replaceState({fromCatalog:location.hash==='#login'},'',address('register'));
+  }else if(!register && location.hash==='#register'){
+    const fromCatalog=history.state?.fromCatalog || cartSize();
+    history.replaceState(null,'',fromCatalog?address('login'):'/account');
+  }
   // При входе из гостевого каталога выбор хранится только в этой вкладке.
-  conceal(location.hash!=='#login');
+  conceal(!register && location.hash!=='#login');
   profile=null;
   drawHeader();
   const title=register?'Регистрация':'Вход в кабинет';
@@ -90,6 +96,7 @@ function login(register=false,note=''){
     </form>
     ${button(register?'login':'register',register?'Уже есть профиль':'Зарегистрироваться')}
   </section></div>`;
+  main.querySelector('[name=email]').value=email;
 }
 
 /** При потере сеанса очищает даже несохранённый состав. */
@@ -123,7 +130,7 @@ main.addEventListener('submit',async event=>{
   try{
     const reply=await api(register?'auth/register':'auth/login',values);
     if(run!==revision)return;
-    if(register)return login(false,reply.detail);
+    if(register)return login(false,reply.detail,values.email);
     profile=reply;
     if(manager())clearCart();
     if(location.hash==='#login'){
@@ -134,7 +141,10 @@ main.addEventListener('submit',async event=>{
     await show();
   }catch(error){
     if(run!==revision)return;
+    form.elements.email.value=values.email;
     notice.textContent=error.status===401?'Неверный адрес или пароль.':
+      error.status===403?'Не удалось подтвердить адрес сайта. Откройте ссылку в браузере и обновите страницу.':
+      error.status===422?'Проверьте адрес почты и длину пароля (от 12 до 128 символов).':
       error.status?error.message:'Сервис недоступен. Повторите попытку.';
   }finally{
     if(run===revision)lock(false);
@@ -201,7 +211,7 @@ async function restore(changed=false){
     if(run!==revision)return;
     if(!actual){
       if(previous&&previous!==guest)return expired();
-      if(!guestScreens.includes(location.hash.slice(1)))return login();
+      if(!guestScreens.includes(location.hash.slice(1)))return login(location.hash==='#register');
       actual=guest;
     }
     if(previous&&(previous.email!==actual.email||previous.role!==actual.role)){
